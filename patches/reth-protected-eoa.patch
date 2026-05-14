@@ -1,0 +1,484 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d185cfd..02ae413 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -8551,16 +8551,21 @@ version = "2.2.0"
+ dependencies = [
+  "alloy-consensus",
+  "alloy-eips 2.0.4",
++ "alloy-evm",
++ "alloy-network",
+  "alloy-primitives",
+  "alloy-rlp",
+  "alloy-rpc-types-eth",
+  "arbitrary",
++ "bytes",
+  "proptest",
+  "proptest-arbitrary-interop",
+  "rand 0.9.4",
+  "reth-codecs",
+  "reth-primitives-traits",
++ "reth-rpc-traits",
+  "reth-zstd-compressors",
++ "revm",
+  "serde",
+  "serde_json",
+  "serde_with",
+diff --git a/crates/ethereum/evm/src/receipt.rs b/crates/ethereum/evm/src/receipt.rs
+index 932c6ca..ca44d85 100644
+--- a/crates/ethereum/evm/src/receipt.rs
++++ b/crates/ethereum/evm/src/receipt.rs
+@@ -1,6 +1,5 @@
+-use alloy_consensus::TxType;
+ use alloy_evm::eth::receipt_builder::{ReceiptBuilder, ReceiptBuilderCtx};
+-use reth_ethereum_primitives::{Receipt, TransactionSigned};
++use reth_ethereum_primitives::{Receipt, TransactionSigned, TxType};
+ use reth_evm::Evm;
+ 
+ /// A builder that operates on Reth primitive types, specifically [`TransactionSigned`] and
+diff --git a/crates/ethereum/node/src/node.rs b/crates/ethereum/node/src/node.rs
+index eca9d36..f23e982 100644
+--- a/crates/ethereum/node/src/node.rs
++++ b/crates/ethereum/node/src/node.rs
+@@ -4,13 +4,17 @@ pub use crate::{payload::EthereumPayloadBuilder, EthereumEngineValidator};
+ use crate::{EthEngineTypes, EthEvmConfig};
+ use alloy_eips::{eip7840::BlobParams, merge::EPOCH_SLOTS};
+ use alloy_network::Ethereum;
++use alloy_rpc_types_eth::TransactionTrait;
+ use alloy_rpc_types_engine::ExecutionData;
+ use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks, Hardforks};
+ use reth_engine_local::LocalPayloadAttributesBuilder;
+ use reth_engine_primitives::EngineTypes;
+ use reth_ethereum_consensus::EthBeaconConsensus;
+ use reth_ethereum_engine_primitives::{EthBuiltPayload, EthPayloadAttributes};
+-use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
++use reth_ethereum_primitives::{
++    protected_eoa_intent_allowed, protected_eoa_is_active, EthPrimitives, TransactionSigned,
++    PROTECTED_EOA_TX_TYPE_ID,
++};
+ use reth_evm::{
+     eth::spec::EthExecutorSpec, ConfigureEvm, EvmFactory, EvmFactoryFor, NextBlockEnvAttributes,
+ };
+@@ -52,8 +56,9 @@ use reth_rpc_eth_types::{error::FromEvmError, EthApiError};
+ use reth_rpc_server_types::RethRpcModule;
+ use reth_tracing::tracing::{debug, info};
+ use reth_transaction_pool::{
+-    blobstore::DiskFileBlobStore, EthTransactionPool, PoolPooledTx, PoolTransaction,
+-    TransactionPool, TransactionValidationTaskExecutor,
++    blobstore::DiskFileBlobStore, error::InvalidPoolTransactionError, EthPooledTransaction,
++    EthTransactionPool, PoolPooledTx, PoolTransaction, TransactionPool,
++    TransactionValidationTaskExecutor,
+ };
+ use revm::context::TxEnv;
+ use std::{marker::PhantomData, sync::Arc, time::SystemTime};
+@@ -511,8 +516,8 @@ where
+     ) -> eyre::Result<Self::Pool> {
+         let pool_config = ctx.pool_config();
+ 
+-        let blobs_disabled = ctx.config().txpool.disable_blobs_support ||
+-            ctx.config().txpool.blobpool_max_count == 0;
++        let blobs_disabled = ctx.config().txpool.disable_blobs_support
++            || ctx.config().txpool.blobpool_max_count == 0;
+ 
+         let blob_cache_size = if let Some(blob_cache_size) = pool_config.blob_cache_size {
+             Some(blob_cache_size)
+@@ -537,6 +542,7 @@ where
+         let validator =
+             TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config)
+                 .set_eip4844(!blobs_disabled)
++                .with_custom_tx_type(PROTECTED_EOA_TX_TYPE_ID)
+                 .kzg_settings(ctx.kzg_settings()?)
+                 .with_max_tx_input_bytes(ctx.config().txpool.max_tx_input_bytes)
+                 .with_local_transactions_config(pool_config.local_transactions_config.clone())
+@@ -544,7 +550,31 @@ where
+                 .with_max_tx_gas_limit(ctx.config().txpool.max_tx_gas_limit)
+                 .with_minimum_priority_fee(ctx.config().txpool.minimum_priority_fee)
+                 .with_additional_tasks(ctx.config().txpool.additional_validation_tasks)
+-                .build_with_tasks(ctx.task_executor().clone(), blob_store.clone());
++                .build_with_tasks(ctx.task_executor().clone(), blob_store.clone())
++                .map(|mut validator| {
++                    validator.set_additional_stateful_validation(
++                        |_, tx: &EthPooledTransaction, _| {
++                            if alloy_eips::eip2718::Typed2718::ty(tx) != PROTECTED_EOA_TX_TYPE_ID
++                                && protected_eoa_is_active(*tx.sender_ref())
++                                && !protected_eoa_intent_allowed(
++                                    *tx.sender_ref(),
++                                    tx.nonce(),
++                                    tx.kind(),
++                                    tx.value(),
++                                    tx.input(),
++                                )
++                            {
++                                return Err(
++                                    InvalidPoolTransactionError::ProtectedAccountNormalTxDisabled(
++                                        *tx.sender_ref(),
++                                    ),
++                                );
++                            }
++                            Ok(())
++                        },
++                    );
++                    validator
++                });
+ 
+         if validator.validator().eip4844() {
+             // initializing the KZG settings can be expensive, this should be done upfront so that
+diff --git a/crates/ethereum/payload/src/lib.rs b/crates/ethereum/payload/src/lib.rs
+index 2d6c2e2..c21806b 100644
+--- a/crates/ethereum/payload/src/lib.rs
++++ b/crates/ethereum/payload/src/lib.rs
+@@ -8,7 +8,7 @@
+ #![cfg_attr(not(test), warn(unused_crate_dependencies))]
+ #![cfg_attr(docsrs, feature(doc_cfg))]
+ 
+-use alloy_consensus::Transaction;
++use alloy_consensus::{transaction::TxHashRef, Transaction};
+ use alloy_primitives::U256;
+ use alloy_rlp::Encodable;
+ use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
+diff --git a/crates/ethereum/primitives/Cargo.toml b/crates/ethereum/primitives/Cargo.toml
+index f9f2ab6..80ffe99 100644
+--- a/crates/ethereum/primitives/Cargo.toml
++++ b/crates/ethereum/primitives/Cargo.toml
+@@ -18,11 +18,17 @@ reth-primitives-traits.workspace = true
+ 
+ # ethereum
+ alloy-eips = { workspace = true, features = ["k256"] }
++alloy-network = { workspace = true, optional = true }
+ alloy-primitives.workspace = true
+ alloy-consensus = { workspace = true, features = ["serde"] }
++alloy-evm = { workspace = true, optional = true }
++alloy-rlp.workspace = true
+ alloy-rpc-types-eth = { workspace = true, optional = true }
++revm = { workspace = true, optional = true }
+ 
+ # misc
++bytes.workspace = true
++reth-rpc-traits = { workspace = true, optional = true }
+ serde = { workspace = true, optional = true }
+ 
+ [dev-dependencies]
+@@ -46,6 +52,10 @@ test-utils = [
+ std = [
+     "alloy-consensus/std",
+     "alloy-primitives/std",
++    "dep:alloy-evm",
++    "alloy-evm/std",
++    "dep:revm",
++    "revm/std",
+     "reth-primitives-traits/std",
+     "serde?/std",
+     "alloy-eips/std",
+@@ -82,5 +92,7 @@ serde = [
+ ]
+ rpc = [
+     "dep:alloy-rpc-types-eth",
++    "dep:alloy-network",
++    "dep:reth-rpc-traits",
+     "alloy-rpc-types-eth?/serde",
+ ]
+diff --git a/crates/ethereum/primitives/src/lib.rs b/crates/ethereum/primitives/src/lib.rs
+index 5e799e9..f72effb 100644
+--- a/crates/ethereum/primitives/src/lib.rs
++++ b/crates/ethereum/primitives/src/lib.rs
+@@ -9,6 +9,8 @@
+ #![cfg_attr(not(test), warn(unused_crate_dependencies))]
+ #![cfg_attr(not(feature = "std"), no_std)]
+ 
++extern crate alloc;
++
+ // Feature-only dep: activated by `reth-codec` feature for downstream consumers.
+ #[cfg(feature = "reth-codec")]
+ use reth_codecs as _;
+@@ -16,19 +18,23 @@ use reth_codecs as _;
+ mod receipt;
+ pub use receipt::*;
+ 
+-pub use alloy_consensus::{transaction::PooledTransaction, TxType};
+-use alloy_consensus::{TxEip4844, TxEip4844WithSidecar};
+-use alloy_eips::eip7594::BlobTransactionSidecarVariant;
++mod protected_eoa;
++pub use protected_eoa::*;
++
++pub use alloy_consensus::transaction::PooledTransaction;
++use alloy_consensus::TxEip4844;
++
++/// Transaction type enum used by protected EOA receipts and metrics.
++pub type TxType = ProtectedEoaTxType;
+ 
+ /// Typed Transaction type without a signature
+ pub type Transaction = alloy_consensus::EthereumTypedTransaction<TxEip4844>;
+ 
+ /// Signed transaction.
+-pub type TransactionSigned = alloy_consensus::EthereumTxEnvelope<TxEip4844>;
++pub type TransactionSigned = ProtectedEoaTxEnvelope;
+ 
+ /// A type alias for [`PooledTransaction`] that's also generic over blob sidecar.
+-pub type PooledTransactionVariant =
+-    alloy_consensus::EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>;
++pub type PooledTransactionVariant = ProtectedEoaPooledTxEnvelope;
+ 
+ /// Type alias for the ethereum block
+ pub type Block = alloy_consensus::Block<TransactionSigned>;
+diff --git a/crates/ethereum/primitives/src/receipt.rs b/crates/ethereum/primitives/src/receipt.rs
+index f916620..3d10f2a 100644
+--- a/crates/ethereum/primitives/src/receipt.rs
++++ b/crates/ethereum/primitives/src/receipt.rs
+@@ -1,9 +1,10 @@
+-use alloy_consensus::TxType;
+ pub use alloy_consensus::{EthereumReceipt, TxTy};
+ use alloy_eips::eip2718::Encodable2718;
+ use alloy_primitives::B256;
+ use reth_primitives_traits::proofs::ordered_trie_root_with_encoder;
+ 
++use crate::TxType;
++
+ /// Raw ethereum receipt.
+ pub type Receipt<T = TxType> = EthereumReceipt<T>;
+ 
+diff --git a/crates/net/network/src/metrics.rs b/crates/net/network/src/metrics.rs
+index b8c6634..9248711 100644
+--- a/crates/net/network/src/metrics.rs
++++ b/crates/net/network/src/metrics.rs
+@@ -628,6 +628,9 @@ impl TxTypesCounter {
+             TxType::Eip7702 => {
+                 self.eip7702 += 1;
+             }
++            TxType::ProtectedEoa => {
++                self.other += 1;
++            }
+         }
+     }
+ 
+diff --git a/crates/rpc/rpc-api/src/reth.rs b/crates/rpc/rpc-api/src/reth.rs
+index 7561c2b..1a97bfb 100644
+--- a/crates/rpc/rpc-api/src/reth.rs
++++ b/crates/rpc/rpc-api/src/reth.rs
+@@ -1,5 +1,5 @@
+ use alloy_eips::BlockId;
+-use alloy_primitives::{map::AddressMap, U256, U64};
++use alloy_primitives::{map::AddressMap, Address, Bytes, U256, U64};
+ use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+ 
+ // Required for the subscription attributes below
+@@ -28,6 +28,31 @@ pub trait RethApi {
+         count: Option<U64>,
+     ) -> RpcResult<Option<serde_json::Value>>;
+ 
++    /// Activates protected mode for an account.
++    #[method(name = "activateProtectedAccount")]
++    async fn reth_activate_protected_account(
++        &self,
++        account: Address,
++    ) -> RpcResult<bool>;
++
++    /// Authorizes one exact normal transaction intent for MetaMask testing.
++    #[method(name = "authorizeProtectedIntent")]
++    async fn reth_authorize_protected_intent(
++        &self,
++        account: Address,
++        nonce: U64,
++        to: Address,
++        value: U256,
++        input: Bytes,
++    ) -> RpcResult<bool>;
++
++    /// Returns local protected mode status for an account.
++    #[method(name = "protectedAccountStatus")]
++    async fn reth_protected_account_status(
++        &self,
++        account: Address,
++    ) -> RpcResult<serde_json::Value>;
++
+     /// Subscribe to json `ChainNotifications`
+     #[subscription(
+         name = "subscribeChainNotifications",
+diff --git a/crates/rpc/rpc-eth-types/src/error/mod.rs b/crates/rpc/rpc-eth-types/src/error/mod.rs
+index 872ba92..3b4f726 100644
+--- a/crates/rpc/rpc-eth-types/src/error/mod.rs
++++ b/crates/rpc/rpc-eth-types/src/error/mod.rs
+@@ -735,6 +735,9 @@ pub enum RpcInvalidTransactionError {
+         /// Minimum required priority fee.
+         minimum_priority_fee: u128,
+     },
++    /// A protected account rejected a normal base-key transaction.
++    #[error("protected account {0} rejects normal transactions")]
++    ProtectedAccountNormalTxDisabled(Address),
+     /// Any other error
+     #[error("{0}")]
+     Other(Box<dyn ToRpcError>),
+@@ -1097,6 +1100,9 @@ impl From<InvalidPoolTransactionError> for RpcPoolError {
+                     minimum_priority_fee,
+                 })
+             }
++            InvalidPoolTransactionError::ProtectedAccountNormalTxDisabled(address) => {
++                Self::Invalid(RpcInvalidTransactionError::ProtectedAccountNormalTxDisabled(address))
++            }
+         }
+     }
+ }
+diff --git a/crates/rpc/rpc-eth-types/src/receipt.rs b/crates/rpc/rpc-eth-types/src/receipt.rs
+index 97e888d..f7ddb09 100644
+--- a/crates/rpc/rpc-eth-types/src/receipt.rs
++++ b/crates/rpc/rpc-eth-types/src/receipt.rs
+@@ -1,12 +1,12 @@
+ //! RPC receipt response builder, extends a layer one receipt with layer two data.
+ 
+ use crate::EthApiError;
+-use alloy_consensus::{ReceiptEnvelope, Transaction};
++use alloy_consensus::{ReceiptEnvelope, Transaction, TxReceipt};
+ use alloy_eips::eip7840::BlobParams;
+ use alloy_primitives::{Address, TxKind};
+ use alloy_rpc_types_eth::{Log, TransactionReceipt};
+ use reth_chainspec::EthChainSpec;
+-use reth_ethereum_primitives::Receipt;
++use reth_ethereum_primitives::{Receipt, TxType};
+ use reth_primitives_traits::{NodePrimitives, TransactionMeta};
+ use reth_rpc_convert::transaction::{ConvertReceiptInput, ReceiptConverter};
+ use std::sync::Arc;
+@@ -80,7 +80,7 @@ impl<ChainSpec> EthReceiptConverter<ChainSpec> {
+             chain_spec,
+             build_rpc_receipt: |receipt: Receipt, next_log_index, meta: TransactionMeta| {
+                 let mut log_index = next_log_index;
+-                receipt
++                let receipt = receipt
+                     .map_logs(|log| {
+                         let idx = log_index;
+                         log_index += 1;
+@@ -94,8 +94,13 @@ impl<ChainSpec> EthReceiptConverter<ChainSpec> {
+                             log_index: Some(idx as u64),
+                             removed: false,
+                         }
+-                    })
+-                    .into()
++                    });
++                let tx_type = receipt.tx_type;
++                let receipt = receipt.into_with_bloom().map_receipt(Into::into);
++                match tx_type {
++                    TxType::Ethereum(tx_type) => ReceiptEnvelope::from_typed(tx_type, receipt),
++                    TxType::ProtectedEoa => ReceiptEnvelope::Eip1559(receipt),
++                }
+             },
+         }
+     }
+diff --git a/crates/rpc/rpc/src/reth.rs b/crates/rpc/rpc/src/reth.rs
+index 9263657..e5d8394 100644
+--- a/crates/rpc/rpc/src/reth.rs
++++ b/crates/rpc/rpc/src/reth.rs
+@@ -2,7 +2,7 @@ use std::{future::Future, sync::Arc};
+ 
+ use alloy_consensus::BlockHeader;
+ use alloy_eips::BlockId;
+-use alloy_primitives::{map::AddressMap, U256, U64};
++use alloy_primitives::{map::AddressMap, Address, Bytes, TxKind, U256, U64};
+ use async_trait::async_trait;
+ use futures::{Stream, StreamExt};
+ use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink};
+@@ -13,6 +13,10 @@ use reth_chain_state::{
+ use reth_errors::RethResult;
+ use reth_evm::{execute::Executor, ConfigureEvm};
+ use reth_execution_types::ExecutionOutcome;
++use reth_ethereum_primitives::{
++    protected_eoa_activate, protected_eoa_authorize_intent, protected_eoa_status,
++    ProtectedEoaIntent,
++};
+ use reth_primitives_traits::{NodePrimitives, SealedHeader};
+ use reth_rpc_api::RethApiServer;
+ use reth_rpc_eth_types::{EthApiError, EthResult};
+@@ -224,6 +228,59 @@ where
+         }
+     }
+ 
++    /// Handler for `reth_activateProtectedAccount`
++    async fn reth_activate_protected_account(
++        &self,
++        account: Address,
++    ) -> RpcResult<bool> {
++        protected_eoa_activate(account);
++        Ok(true)
++    }
++
++    /// Handler for `reth_authorizeProtectedIntent`
++    async fn reth_authorize_protected_intent(
++        &self,
++        account: Address,
++        nonce: U64,
++        to: Address,
++        value: U256,
++        input: Bytes,
++    ) -> RpcResult<bool> {
++        protected_eoa_authorize_intent(
++            account,
++            ProtectedEoaIntent {
++                nonce: nonce.to::<u64>(),
++                to: TxKind::Call(to),
++                value,
++                input,
++            },
++        );
++        Ok(true)
++    }
++
++    /// Handler for `reth_protectedAccountStatus`
++    async fn reth_protected_account_status(
++        &self,
++        account: Address,
++    ) -> RpcResult<serde_json::Value> {
++        let status = protected_eoa_status(account);
++        Ok(serde_json::json!({
++            "account": account,
++            "active": status.active,
++            "intents": status.intents.iter().map(|intent| {
++                serde_json::json!({
++                    "nonce": intent.nonce,
++                    "to": match intent.to {
++                        TxKind::Call(to) => serde_json::json!(to),
++                        TxKind::Create => serde_json::Value::Null,
++                    },
++                    "value": intent.value,
++                    "input": intent.input,
++                })
++            }).collect::<Vec<_>>(),
++        }))
++    }
++
+     /// Handler for `reth_subscribeChainNotifications`
+     async fn reth_subscribe_chain_notifications(
+         &self,
+diff --git a/crates/transaction-pool/src/error.rs b/crates/transaction-pool/src/error.rs
+index d1af893..f18d04a 100644
+--- a/crates/transaction-pool/src/error.rs
++++ b/crates/transaction-pool/src/error.rs
+@@ -293,6 +293,9 @@ pub enum InvalidPoolTransactionError {
+         /// Minimum required priority fee.
+         minimum_priority_fee: u128,
+     },
++    /// A protected account rejects a normal base-key transaction.
++    #[error("protected account {0} rejects normal transactions")]
++    ProtectedAccountNormalTxDisabled(Address),
+ }
+ 
+ // === impl InvalidPoolTransactionError ===
+@@ -412,6 +415,7 @@ impl InvalidPoolTransactionError {
+                 Eip7702PoolTransactionError::AuthorityReserved => false,
+             },
+             Self::PriorityFeeBelowMinimum { .. } => false,
++            Self::ProtectedAccountNormalTxDisabled(_) => false,
+         }
+     }
+ 
+diff --git a/crates/transaction-pool/src/traits.rs b/crates/transaction-pool/src/traits.rs
+index 2fdd0cb..466e123 100644
+--- a/crates/transaction-pool/src/traits.rs
++++ b/crates/transaction-pool/src/traits.rs
+@@ -1502,7 +1502,9 @@ impl PoolTransaction for EthPooledTransaction {
+         let encoded_length = tx.encode_2718_len();
+         let (tx, signer) = tx.into_parts();
+         match tx {
+-            PooledTransactionVariant::Eip4844(tx) => {
++            PooledTransactionVariant::Ethereum(alloy_consensus::EthereumTxEnvelope::Eip4844(
++                tx,
++            )) => {
+                 // include the blob sidecar
+                 let (tx, sig, hash) = tx.into_parts();
+                 let (tx, blob) = tx.into_parts();

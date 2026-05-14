@@ -1,0 +1,929 @@
+diff --git a/crates/ethereum/primitives/src/protected_eoa.rs b/crates/ethereum/primitives/src/protected_eoa.rs
+new file mode 100644
+index 0000000..091f947
+--- /dev/null
++++ b/crates/ethereum/primitives/src/protected_eoa.rs
+@@ -0,0 +1,923 @@
++//! Protected EOA transaction primitives.
++
++use alloc::vec::Vec;
++
++use alloy_consensus::{
++    error::ValueError,
++    transaction::{RlpEcdsaDecodableTx, RlpEcdsaEncodableTx, SignerRecoverable, TxHashRef},
++    EthereumTxEnvelope, InMemorySize, SignableTransaction, Signed, Transaction as AlloyTransaction,
++    TransactionEnvelope, TxEip1559, TxEip2930, TxEip4844, TxEip4844WithSidecar, TxEip7702,
++    TxLegacy,
++};
++use alloy_eips::{
++    eip2718::IsTyped2718, eip2930::AccessList, eip7594::BlobTransactionSidecarVariant,
++    eip7702::SignedAuthorization, Typed2718,
++};
++use alloy_primitives::{Address, Bytes, ChainId, Signature, TxKind, B256, U256};
++use alloy_rlp::{BufMut, Decodable, Encodable};
++
++#[cfg(feature = "std")]
++use std::{
++    collections::BTreeMap,
++    sync::{OnceLock, RwLock},
++};
++
++#[cfg(feature = "std")]
++use alloy_evm::{FromRecoveredTx, FromTxWithEncoded};
++#[cfg(feature = "rpc")]
++use alloy_rpc_types_eth::{Transaction as RpcTransaction, TransactionRequest};
++#[cfg(feature = "rpc")]
++use reth_rpc_traits::{SignTxRequestError, SignableTxRequest, TryIntoSimTx};
++#[cfg(feature = "std")]
++use revm::context::TxEnv;
++
++/// Local protected EOA transaction type id.
++///
++/// EIP-2718 currently permits one-byte typed transactions in the `0x00..=0x7f` range.
++pub const PROTECTED_EOA_TX_TYPE_ID: u8 = 0x50;
++
++/// A protected EOA transaction.
++///
++/// The transaction executes as [`Self::protected_account`]. The ECDSA signature on the outer
++/// signed transaction must recover that same base EOA address, but this transaction is accepted
++/// only on the protected EIP-2718 path after local verification has activated the account.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
++#[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
++pub struct TxProtectedEoa {
++    /// EIP-155 replay protection.
++    #[cfg_attr(feature = "serde", serde(with = "alloy_consensus::private::alloy_serde::quantity"))]
++    pub chain_id: ChainId,
++    /// Nonce of the protected account.
++    #[cfg_attr(feature = "serde", serde(with = "alloy_consensus::private::alloy_serde::quantity"))]
++    pub nonce: u64,
++    /// Maximum gas usable by this transaction.
++    #[cfg_attr(
++        feature = "serde",
++        serde(
++            with = "alloy_consensus::private::alloy_serde::quantity",
++            rename = "gas",
++            alias = "gasLimit"
++        )
++    )]
++    pub gas_limit: u64,
++    /// Maximum total fee per gas.
++    #[cfg_attr(feature = "serde", serde(with = "alloy_consensus::private::alloy_serde::quantity"))]
++    pub max_fee_per_gas: u128,
++    /// Maximum priority fee per gas.
++    #[cfg_attr(feature = "serde", serde(with = "alloy_consensus::private::alloy_serde::quantity"))]
++    pub max_priority_fee_per_gas: u128,
++    /// Account whose base authority is protected and whose nonce/balance/msg.sender are used.
++    pub protected_account: Address,
++    /// Recipient or contract creation marker.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub to: TxKind,
++    /// ETH value.
++    pub value: U256,
++    /// EIP-2930 access list.
++    #[cfg_attr(
++        feature = "serde",
++        serde(deserialize_with = "alloy_consensus::private::alloy_serde::null_as_default")
++    )]
++    pub access_list: AccessList,
++    /// Calldata or initcode.
++    pub input: Bytes,
++    /// Verifier-specific receipt/commitment bytes.
++    pub verifier_data: Bytes,
++}
++
++/// In-process protected account status for the local devnet prototype.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct ProtectedEoaStatus {
++    /// Whether protected mode is active for the account.
++    pub active: bool,
++    /// Locally authorized normal-transaction intents for MetaMask testing.
++    pub intents: Vec<ProtectedEoaIntent>,
++}
++
++#[cfg(feature = "std")]
++type ProtectedEoaRegistry = BTreeMap<Address, Vec<ProtectedEoaIntent>>;
++
++/// A locally authorized transaction intent.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct ProtectedEoaIntent {
++    /// Nonce expected on the protected account.
++    pub nonce: u64,
++    /// Transaction recipient or contract target.
++    pub to: TxKind,
++    /// ETH value expected on the transaction.
++    pub value: U256,
++    /// Calldata expected on the transaction.
++    pub input: Bytes,
++}
++
++#[cfg(feature = "std")]
++static PROTECTED_EOA_REGISTRY: OnceLock<RwLock<ProtectedEoaRegistry>> = OnceLock::new();
++
++#[cfg(feature = "std")]
++fn protected_eoa_registry() -> &'static RwLock<ProtectedEoaRegistry> {
++    PROTECTED_EOA_REGISTRY.get_or_init(|| RwLock::new(BTreeMap::new()))
++}
++
++/// Activates protected mode for `account` locally.
++#[cfg(feature = "std")]
++pub fn protected_eoa_activate(account: Address) {
++    let mut registry =
++        protected_eoa_registry().write().expect("protected EOA registry lock poisoned");
++    registry.entry(account).or_default();
++}
++
++/// Authorizes a normal MetaMask transaction that exactly matches this intent.
++#[cfg(feature = "std")]
++pub fn protected_eoa_authorize_intent(account: Address, intent: ProtectedEoaIntent) {
++    let mut registry =
++        protected_eoa_registry().write().expect("protected EOA registry lock poisoned");
++    registry.entry(account).or_default().push(intent);
++}
++
++/// Returns whether protected mode is active for `account`.
++#[cfg(feature = "std")]
++pub fn protected_eoa_is_active(account: Address) -> bool {
++    protected_eoa_registry()
++        .read()
++        .expect("protected EOA registry lock poisoned")
++        .contains_key(&account)
++}
++
++/// Returns whether a normal transaction matches a locally authorized intent.
++#[cfg(feature = "std")]
++pub fn protected_eoa_intent_allowed(
++    account: Address,
++    nonce: u64,
++    to: TxKind,
++    value: U256,
++    input: &Bytes,
++) -> bool {
++    protected_eoa_registry()
++        .read()
++        .expect("protected EOA registry lock poisoned")
++        .get(&account)
++        .is_some_and(|intents| {
++            intents.iter().any(|intent| {
++                intent.nonce == nonce &&
++                    intent.to == to &&
++                    intent.value == value &&
++                    intent.input == *input
++            })
++        })
++}
++
++/// Returns local protected mode status for `account`.
++#[cfg(feature = "std")]
++pub fn protected_eoa_status(account: Address) -> ProtectedEoaStatus {
++    let registry = protected_eoa_registry().read().expect("protected EOA registry lock poisoned");
++    ProtectedEoaStatus {
++        active: registry.contains_key(&account),
++        intents: registry.get(&account).cloned().unwrap_or_default(),
++    }
++}
++
++fn recover_protected_account(
++    protected_account: Address,
++    recovered_account: Address,
++) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++    if recovered_account != protected_account {
++        return Err(alloy_consensus::crypto::RecoveryError::new());
++    }
++
++    #[cfg(feature = "std")]
++    if !protected_eoa_is_active(protected_account) {
++        return Err(alloy_consensus::crypto::RecoveryError::new());
++    }
++
++    Ok(protected_account)
++}
++
++impl TxProtectedEoa {
++    /// Returns the transaction type byte.
++    pub const fn tx_type() -> u8 {
++        PROTECTED_EOA_TX_TYPE_ID
++    }
++
++    /// Calculates a heuristic for in-memory size.
++    pub fn size(&self) -> usize {
++        core::mem::size_of::<Self>()
++            + self.access_list.size()
++            + self.input.len()
++            + self.verifier_data.len()
++    }
++}
++
++impl RlpEcdsaEncodableTx for TxProtectedEoa {
++    fn rlp_encoded_fields_length(&self) -> usize {
++        self.chain_id.length()
++            + self.nonce.length()
++            + self.max_priority_fee_per_gas.length()
++            + self.max_fee_per_gas.length()
++            + self.gas_limit.length()
++            + self.protected_account.length()
++            + self.to.length()
++            + self.value.length()
++            + self.input.0.length()
++            + self.access_list.length()
++            + self.verifier_data.0.length()
++    }
++
++    fn rlp_encode_fields(&self, out: &mut dyn BufMut) {
++        self.chain_id.encode(out);
++        self.nonce.encode(out);
++        self.max_priority_fee_per_gas.encode(out);
++        self.max_fee_per_gas.encode(out);
++        self.gas_limit.encode(out);
++        self.protected_account.encode(out);
++        self.to.encode(out);
++        self.value.encode(out);
++        self.input.0.encode(out);
++        self.access_list.encode(out);
++        self.verifier_data.0.encode(out);
++    }
++}
++
++impl RlpEcdsaDecodableTx for TxProtectedEoa {
++    const DEFAULT_TX_TYPE: u8 = PROTECTED_EOA_TX_TYPE_ID;
++
++    fn rlp_decode_fields(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
++        Ok(Self {
++            chain_id: Decodable::decode(buf)?,
++            nonce: Decodable::decode(buf)?,
++            max_priority_fee_per_gas: Decodable::decode(buf)?,
++            max_fee_per_gas: Decodable::decode(buf)?,
++            gas_limit: Decodable::decode(buf)?,
++            protected_account: Decodable::decode(buf)?,
++            to: Decodable::decode(buf)?,
++            value: Decodable::decode(buf)?,
++            input: Decodable::decode(buf)?,
++            access_list: Decodable::decode(buf)?,
++            verifier_data: Decodable::decode(buf)?,
++        })
++    }
++}
++
++impl AlloyTransaction for TxProtectedEoa {
++    fn chain_id(&self) -> Option<ChainId> {
++        Some(self.chain_id)
++    }
++
++    fn nonce(&self) -> u64 {
++        self.nonce
++    }
++
++    fn gas_limit(&self) -> u64 {
++        self.gas_limit
++    }
++
++    fn gas_price(&self) -> Option<u128> {
++        None
++    }
++
++    fn max_fee_per_gas(&self) -> u128 {
++        self.max_fee_per_gas
++    }
++
++    fn max_priority_fee_per_gas(&self) -> Option<u128> {
++        Some(self.max_priority_fee_per_gas)
++    }
++
++    fn max_fee_per_blob_gas(&self) -> Option<u128> {
++        None
++    }
++
++    fn priority_fee_or_price(&self) -> u128 {
++        self.max_priority_fee_per_gas
++    }
++
++    fn effective_gas_price(&self, base_fee: Option<u64>) -> u128 {
++        alloy_eips::eip1559::calc_effective_gas_price(
++            self.max_fee_per_gas,
++            self.max_priority_fee_per_gas,
++            base_fee,
++        )
++    }
++
++    fn is_dynamic_fee(&self) -> bool {
++        true
++    }
++
++    fn kind(&self) -> TxKind {
++        self.to
++    }
++
++    fn is_create(&self) -> bool {
++        self.to.is_create()
++    }
++
++    fn value(&self) -> U256 {
++        self.value
++    }
++
++    fn input(&self) -> &Bytes {
++        &self.input
++    }
++
++    fn access_list(&self) -> Option<&AccessList> {
++        Some(&self.access_list)
++    }
++
++    fn blob_versioned_hashes(&self) -> Option<&[B256]> {
++        None
++    }
++
++    fn authorization_list(&self) -> Option<&[SignedAuthorization]> {
++        None
++    }
++}
++
++impl Typed2718 for TxProtectedEoa {
++    fn ty(&self) -> u8 {
++        PROTECTED_EOA_TX_TYPE_ID
++    }
++}
++
++impl IsTyped2718 for TxProtectedEoa {
++    fn is_type(type_id: u8) -> bool {
++        type_id == PROTECTED_EOA_TX_TYPE_ID
++    }
++}
++
++impl SignableTransaction<Signature> for TxProtectedEoa {
++    fn set_chain_id(&mut self, chain_id: ChainId) {
++        self.chain_id = chain_id;
++    }
++
++    fn encode_for_signing(&self, out: &mut dyn BufMut) {
++        out.put_u8(PROTECTED_EOA_TX_TYPE_ID);
++        self.encode(out);
++    }
++
++    fn payload_len_for_signature(&self) -> usize {
++        self.length() + 1
++    }
++}
++
++impl Encodable for TxProtectedEoa {
++    fn encode(&self, out: &mut dyn BufMut) {
++        self.rlp_encode(out);
++    }
++
++    fn length(&self) -> usize {
++        self.rlp_encoded_length()
++    }
++}
++
++impl Decodable for TxProtectedEoa {
++    fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
++        Self::rlp_decode(buf)
++    }
++}
++
++impl InMemorySize for TxProtectedEoa {
++    fn size(&self) -> usize {
++        Self::size(self)
++    }
++}
++
++/// Consensus transaction envelope for the protected EOA devnet.
++#[derive(Clone, Debug, TransactionEnvelope)]
++#[envelope(
++    alloy_consensus = alloy_consensus,
++    tx_type_name = ProtectedEoaTxType,
++    serde_cfg(feature = "serde"),
++    arbitrary_cfg(feature = "arbitrary")
++)]
++pub enum ProtectedEoaTxEnvelope {
++    /// Standard Ethereum transactions.
++    #[envelope(flatten)]
++    Ethereum(EthereumTxEnvelope<TxEip4844>),
++    /// Protected EOA transaction.
++    #[envelope(ty = 80)]
++    ProtectedEoa(Signed<TxProtectedEoa>),
++}
++
++/// Pooled/network transaction envelope for the protected EOA devnet.
++#[derive(Clone, Debug, TransactionEnvelope)]
++#[envelope(
++    alloy_consensus = alloy_consensus,
++    tx_type_name = ProtectedEoaPooledTxType,
++    serde_cfg(feature = "serde"),
++    arbitrary_cfg(feature = "arbitrary")
++)]
++pub enum ProtectedEoaPooledTxEnvelope {
++    /// Standard Ethereum pooled transactions.
++    #[envelope(flatten)]
++    Ethereum(EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>),
++    /// Protected EOA transaction.
++    #[envelope(ty = 80)]
++    ProtectedEoa(Signed<TxProtectedEoa>),
++}
++
++impl Default for ProtectedEoaTxType {
++    fn default() -> Self {
++        Self::Ethereum(alloy_consensus::TxType::Legacy)
++    }
++}
++
++#[allow(non_upper_case_globals)]
++impl ProtectedEoaTxType {
++    /// Compatibility constant for legacy Ethereum transaction type.
++    pub const Legacy: Self = Self::Ethereum(alloy_consensus::TxType::Legacy);
++    /// Compatibility constant for EIP-2930 Ethereum transaction type.
++    pub const Eip2930: Self = Self::Ethereum(alloy_consensus::TxType::Eip2930);
++    /// Compatibility constant for EIP-1559 Ethereum transaction type.
++    pub const Eip1559: Self = Self::Ethereum(alloy_consensus::TxType::Eip1559);
++    /// Compatibility constant for EIP-4844 Ethereum transaction type.
++    pub const Eip4844: Self = Self::Ethereum(alloy_consensus::TxType::Eip4844);
++    /// Compatibility constant for EIP-7702 Ethereum transaction type.
++    pub const Eip7702: Self = Self::Ethereum(alloy_consensus::TxType::Eip7702);
++}
++
++impl InMemorySize for ProtectedEoaTxType {
++    fn size(&self) -> usize {
++        core::mem::size_of::<Self>()
++    }
++}
++
++impl InMemorySize for ProtectedEoaPooledTxType {
++    fn size(&self) -> usize {
++        core::mem::size_of::<Self>()
++    }
++}
++
++impl ProtectedEoaTxEnvelope {
++    /// Creates a standard Ethereum transaction from an unsigned typed transaction and signature.
++    pub fn new_unhashed(
++        transaction: alloy_consensus::EthereumTypedTransaction<TxEip4844>,
++        signature: Signature,
++    ) -> Self {
++        Self::Ethereum(EthereumTxEnvelope::new_unhashed(transaction, signature))
++    }
++
++    /// Creates a standard Ethereum transaction from an unsigned typed transaction, signature, and
++    /// known hash.
++    pub fn new_unchecked(
++        transaction: alloy_consensus::EthereumTypedTransaction<TxEip4844>,
++        signature: Signature,
++        hash: B256,
++    ) -> Self {
++        Self::Ethereum(EthereumTxEnvelope::new_unchecked(transaction, signature, hash))
++    }
++
++    /// Returns the protected EOA transaction if this is type `0x50`.
++    pub const fn as_protected_eoa(&self) -> Option<&Signed<TxProtectedEoa>> {
++        match self {
++            Self::ProtectedEoa(tx) => Some(tx),
++            Self::Ethereum(_) => None,
++        }
++    }
++
++    /// Returns the EIP-4844 transaction if this wraps one.
++    pub const fn as_eip4844(&self) -> Option<&Signed<TxEip4844>> {
++        match self {
++            Self::Ethereum(tx) => tx.as_eip4844(),
++            Self::ProtectedEoa(_) => None,
++        }
++    }
++
++    /// Returns the transaction signature.
++    pub const fn signature(&self) -> &Signature {
++        match self {
++            Self::Ethereum(tx) => tx.signature(),
++            Self::ProtectedEoa(tx) => tx.signature(),
++        }
++    }
++
++    /// Returns the transaction hash.
++    pub fn hash(&self) -> &B256 {
++        self.tx_hash()
++    }
++
++    /// Converts this transaction to a pooled EIP-4844 transaction with the given sidecar.
++    pub fn try_into_pooled_eip4844(
++        self,
++        sidecar: BlobTransactionSidecarVariant,
++    ) -> Result<ProtectedEoaPooledTxEnvelope, ValueError<Self>> {
++        match self {
++            Self::Ethereum(tx) => tx
++                .try_into_pooled_eip4844(sidecar)
++                .map(ProtectedEoaPooledTxEnvelope::Ethereum)
++                .map_err(ValueError::convert),
++            this @ Self::ProtectedEoa(_) => {
++                Err(ValueError::new_static(this, "Expected 4844 transaction"))
++            }
++        }
++    }
++}
++
++impl ProtectedEoaPooledTxEnvelope {
++    /// Returns the protected EOA transaction if this is type `0x50`.
++    pub const fn as_protected_eoa(&self) -> Option<&Signed<TxProtectedEoa>> {
++        match self {
++            Self::ProtectedEoa(tx) => Some(tx),
++            Self::Ethereum(_) => None,
++        }
++    }
++}
++
++#[cfg(feature = "rpc")]
++impl From<ProtectedEoaTxEnvelope> for alloy_consensus::TxEnvelope {
++    fn from(value: ProtectedEoaTxEnvelope) -> Self {
++        match value {
++            ProtectedEoaTxEnvelope::Ethereum(tx) => tx.into(),
++            ProtectedEoaTxEnvelope::ProtectedEoa(tx) => {
++                let (tx, signature, hash) = tx.into_parts();
++                Self::Eip1559(Signed::new_unchecked(
++                    TxEip1559 {
++                        chain_id: tx.chain_id,
++                        nonce: tx.nonce,
++                        gas_limit: tx.gas_limit,
++                        max_fee_per_gas: tx.max_fee_per_gas,
++                        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
++                        to: tx.to,
++                        value: tx.value,
++                        access_list: tx.access_list,
++                        input: tx.input,
++                    },
++                    signature,
++                    hash,
++                ))
++            }
++        }
++    }
++}
++
++#[cfg(feature = "rpc")]
++impl From<RpcTransaction> for ProtectedEoaTxEnvelope {
++    fn from(value: RpcTransaction) -> Self {
++        let tx: EthereumTxEnvelope<TxEip4844> = value.into();
++        tx.into()
++    }
++}
++
++#[cfg(feature = "rpc")]
++impl SignableTxRequest<ProtectedEoaTxEnvelope> for TransactionRequest {
++    async fn try_build_and_sign(
++        self,
++        signer: impl alloy_network::TxSigner<Signature> + Send,
++    ) -> Result<ProtectedEoaTxEnvelope, SignTxRequestError> {
++        let tx = <Self as SignableTxRequest<EthereumTxEnvelope<TxEip4844>>>::try_build_and_sign(
++            self, signer,
++        )
++        .await?;
++        Ok(tx.into())
++    }
++}
++
++#[cfg(feature = "rpc")]
++impl TryIntoSimTx<ProtectedEoaTxEnvelope> for TransactionRequest {
++    fn try_into_sim_tx(self) -> Result<ProtectedEoaTxEnvelope, ValueError<Self>> {
++        <Self as TryIntoSimTx<EthereumTxEnvelope<TxEip4844>>>::try_into_sim_tx(self).map(Into::into)
++    }
++}
++
++#[cfg(feature = "std")]
++fn tx_env_for_protected_eoa(tx: &TxProtectedEoa, caller: Address) -> TxEnv {
++    TxEnv {
++        tx_type: alloy_consensus::TxType::Eip1559 as u8,
++        caller,
++        gas_limit: tx.gas_limit,
++        gas_price: tx.max_fee_per_gas,
++        kind: tx.to,
++        value: tx.value,
++        data: tx.input.clone(),
++        nonce: tx.nonce,
++        chain_id: Some(tx.chain_id),
++        gas_priority_fee: Some(tx.max_priority_fee_per_gas),
++        access_list: tx.access_list.clone(),
++        ..Default::default()
++    }
++}
++
++#[cfg(feature = "std")]
++impl FromRecoveredTx<ProtectedEoaTxEnvelope> for TxEnv {
++    fn from_recovered_tx(tx: &ProtectedEoaTxEnvelope, sender: Address) -> Self {
++        match tx {
++            ProtectedEoaTxEnvelope::Ethereum(tx) => Self::from_recovered_tx(tx, sender),
++            ProtectedEoaTxEnvelope::ProtectedEoa(tx) => tx_env_for_protected_eoa(tx.tx(), sender),
++        }
++    }
++}
++
++#[cfg(feature = "std")]
++impl FromTxWithEncoded<ProtectedEoaTxEnvelope> for TxEnv {
++    fn from_encoded_tx(tx: &ProtectedEoaTxEnvelope, sender: Address, encoded: Bytes) -> Self {
++        match tx {
++            ProtectedEoaTxEnvelope::Ethereum(tx) => Self::from_encoded_tx(tx, sender, encoded),
++            ProtectedEoaTxEnvelope::ProtectedEoa(tx) => tx_env_for_protected_eoa(tx.tx(), sender),
++        }
++    }
++}
++
++impl From<EthereumTxEnvelope<TxEip4844>> for ProtectedEoaTxEnvelope {
++    fn from(value: EthereumTxEnvelope<TxEip4844>) -> Self {
++        Self::Ethereum(value)
++    }
++}
++
++impl From<EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>>
++    for ProtectedEoaPooledTxEnvelope
++{
++    fn from(
++        value: EthereumTxEnvelope<TxEip4844WithSidecar<BlobTransactionSidecarVariant>>,
++    ) -> Self {
++        Self::Ethereum(value)
++    }
++}
++
++impl From<Signed<TxProtectedEoa>> for ProtectedEoaTxEnvelope {
++    fn from(value: Signed<TxProtectedEoa>) -> Self {
++        Self::ProtectedEoa(value)
++    }
++}
++
++impl From<Signed<TxProtectedEoa>> for ProtectedEoaPooledTxEnvelope {
++    fn from(value: Signed<TxProtectedEoa>) -> Self {
++        Self::ProtectedEoa(value)
++    }
++}
++
++impl From<ProtectedEoaPooledTxEnvelope> for ProtectedEoaTxEnvelope {
++    fn from(value: ProtectedEoaPooledTxEnvelope) -> Self {
++        match value {
++            ProtectedEoaPooledTxEnvelope::Ethereum(tx) => Self::Ethereum(tx.into()),
++            ProtectedEoaPooledTxEnvelope::ProtectedEoa(tx) => Self::ProtectedEoa(tx),
++        }
++    }
++}
++
++impl TryFrom<ProtectedEoaTxEnvelope> for ProtectedEoaPooledTxEnvelope {
++    type Error = ValueError<ProtectedEoaTxEnvelope>;
++
++    fn try_from(value: ProtectedEoaTxEnvelope) -> Result<Self, Self::Error> {
++        match value {
++            ProtectedEoaTxEnvelope::Ethereum(tx) => {
++                tx.try_into_pooled().map(Self::Ethereum).map_err(ValueError::convert)
++            }
++            ProtectedEoaTxEnvelope::ProtectedEoa(tx) => Ok(Self::ProtectedEoa(tx)),
++        }
++    }
++}
++
++macro_rules! impl_from_signed_eth {
++    ($tx:ty, $variant:ident) => {
++        impl From<Signed<$tx>> for ProtectedEoaTxEnvelope {
++            fn from(value: Signed<$tx>) -> Self {
++                Self::Ethereum(EthereumTxEnvelope::$variant(value))
++            }
++        }
++    };
++}
++
++impl_from_signed_eth!(TxLegacy, Legacy);
++impl_from_signed_eth!(TxEip2930, Eip2930);
++impl_from_signed_eth!(TxEip1559, Eip1559);
++impl_from_signed_eth!(TxEip4844, Eip4844);
++impl_from_signed_eth!(TxEip7702, Eip7702);
++
++impl TxHashRef for ProtectedEoaTxEnvelope {
++    fn tx_hash(&self) -> &B256 {
++        match self {
++            Self::Ethereum(tx) => tx.tx_hash(),
++            Self::ProtectedEoa(tx) => tx.tx_hash(),
++        }
++    }
++}
++
++impl TxHashRef for ProtectedEoaPooledTxEnvelope {
++    fn tx_hash(&self) -> &B256 {
++        match self {
++            Self::Ethereum(tx) => tx.tx_hash(),
++            Self::ProtectedEoa(tx) => tx.tx_hash(),
++        }
++    }
++}
++
++impl SignerRecoverable for ProtectedEoaTxEnvelope {
++    fn recover_signer(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++        match self {
++            Self::Ethereum(tx) => tx.recover_signer(),
++            Self::ProtectedEoa(tx) => {
++                let account = tx.recover_signer()?;
++                recover_protected_account(tx.tx().protected_account, account)
++            }
++        }
++    }
++
++    fn recover_signer_unchecked(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++        match self {
++            Self::Ethereum(tx) => tx.recover_signer_unchecked(),
++            Self::ProtectedEoa(tx) => {
++                let account = tx.recover_signer_unchecked()?;
++                recover_protected_account(tx.tx().protected_account, account)
++            }
++        }
++    }
++
++    fn recover_with_buf(
++        &self,
++        buf: &mut Vec<u8>,
++    ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++        match self {
++            Self::Ethereum(tx) => tx.recover_with_buf(buf),
++            Self::ProtectedEoa(tx) => {
++                let account = tx.recover_with_buf(buf)?;
++                recover_protected_account(tx.tx().protected_account, account)
++            }
++        }
++    }
++
++    fn recover_unchecked_with_buf(
++        &self,
++        buf: &mut Vec<u8>,
++    ) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++        match self {
++            Self::Ethereum(tx) => tx.recover_unchecked_with_buf(buf),
++            Self::ProtectedEoa(tx) => {
++                let account = tx.recover_unchecked_with_buf(buf)?;
++                recover_protected_account(tx.tx().protected_account, account)
++            }
++        }
++    }
++}
++
++impl SignerRecoverable for ProtectedEoaPooledTxEnvelope {
++    fn recover_signer(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++        match self {
++            Self::Ethereum(tx) => tx.recover_signer(),
++            Self::ProtectedEoa(tx) => {
++                let account = tx.recover_signer()?;
++                recover_protected_account(tx.tx().protected_account, account)
++            }
++        }
++    }
++
++    fn recover_signer_unchecked(&self) -> Result<Address, alloy_consensus::crypto::RecoveryError> {
++        match self {
++            Self::Ethereum(tx) => tx.recover_signer_unchecked(),
++            Self::ProtectedEoa(tx) => {
++                let account = tx.recover_signer_unchecked()?;
++                recover_protected_account(tx.tx().protected_account, account)
++            }
++        }
++    }
++}
++
++impl InMemorySize for ProtectedEoaTxEnvelope {
++    fn size(&self) -> usize {
++        match self {
++            Self::Ethereum(tx) => tx.size(),
++            Self::ProtectedEoa(tx) => tx.size(),
++        }
++    }
++}
++
++impl InMemorySize for ProtectedEoaPooledTxEnvelope {
++    fn size(&self) -> usize {
++        match self {
++            Self::Ethereum(tx) => tx.size(),
++            Self::ProtectedEoa(tx) => tx.size(),
++        }
++    }
++}
++
++#[cfg(feature = "reth-codec")]
++mod compact {
++    use super::*;
++    use alloy_eips::{Decodable2718, Encodable2718};
++    use alloy_primitives::bytes::{Buf, BufMut};
++    use reth_codecs::{
++        txtype::{
++            COMPACT_EXTENDED_IDENTIFIER_FLAG, COMPACT_IDENTIFIER_EIP1559,
++            COMPACT_IDENTIFIER_EIP2930, COMPACT_IDENTIFIER_LEGACY,
++        },
++        Compact,
++    };
++
++    impl Compact for TxProtectedEoa {
++        fn to_compact<B>(&self, buf: &mut B) -> usize
++        where
++            B: BufMut + AsMut<[u8]>,
++        {
++            let start = buf.as_mut().len();
++            self.encode(buf);
++            buf.as_mut().len() - start
++        }
++
++        fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
++            let mut encoded = &buf[..len];
++            let tx = Self::decode(&mut encoded).expect("valid protected EOA compact transaction");
++            debug_assert!(encoded.is_empty());
++            (tx, &buf[len..])
++        }
++    }
++
++    impl Compact for ProtectedEoaTxType {
++        fn to_compact<B>(&self, buf: &mut B) -> usize
++        where
++            B: BufMut + AsMut<[u8]>,
++        {
++            match self {
++                Self::Ethereum(alloy_consensus::TxType::Legacy) => COMPACT_IDENTIFIER_LEGACY,
++                Self::Ethereum(alloy_consensus::TxType::Eip2930) => COMPACT_IDENTIFIER_EIP2930,
++                Self::Ethereum(alloy_consensus::TxType::Eip1559) => COMPACT_IDENTIFIER_EIP1559,
++                Self::Ethereum(tx_type) => {
++                    buf.put_u8(tx_type.ty());
++                    COMPACT_EXTENDED_IDENTIFIER_FLAG
++                }
++                Self::ProtectedEoa => {
++                    buf.put_u8(PROTECTED_EOA_TX_TYPE_ID);
++                    COMPACT_EXTENDED_IDENTIFIER_FLAG
++                }
++            }
++        }
++
++        fn from_compact(mut buf: &[u8], identifier: usize) -> (Self, &[u8]) {
++            match identifier {
++                COMPACT_IDENTIFIER_LEGACY => (Self::Ethereum(alloy_consensus::TxType::Legacy), buf),
++                COMPACT_IDENTIFIER_EIP2930 => {
++                    (Self::Ethereum(alloy_consensus::TxType::Eip2930), buf)
++                }
++                COMPACT_IDENTIFIER_EIP1559 => {
++                    (Self::Ethereum(alloy_consensus::TxType::Eip1559), buf)
++                }
++                COMPACT_EXTENDED_IDENTIFIER_FLAG => {
++                    let ty = buf.get_u8();
++                    if ty == PROTECTED_EOA_TX_TYPE_ID {
++                        (Self::ProtectedEoa, buf)
++                    } else {
++                        let inner = alloy_consensus::TxType::try_from(ty)
++                            .expect("unsupported ethereum transaction type");
++                        (Self::Ethereum(inner), buf)
++                    }
++                }
++                _ => panic!("unknown protected EOA transaction type compact identifier"),
++            }
++        }
++    }
++
++    impl Compact for ProtectedEoaPooledTxType {
++        fn to_compact<B>(&self, buf: &mut B) -> usize
++        where
++            B: BufMut + AsMut<[u8]>,
++        {
++            match self {
++                Self::Ethereum(inner) => ProtectedEoaTxType::Ethereum(*inner).to_compact(buf),
++                Self::ProtectedEoa => ProtectedEoaTxType::ProtectedEoa.to_compact(buf),
++            }
++        }
++
++        fn from_compact(buf: &[u8], identifier: usize) -> (Self, &[u8]) {
++            let (tx_type, buf) = ProtectedEoaTxType::from_compact(buf, identifier);
++            match tx_type {
++                ProtectedEoaTxType::Ethereum(inner) => (Self::Ethereum(inner), buf),
++                ProtectedEoaTxType::ProtectedEoa => (Self::ProtectedEoa, buf),
++            }
++        }
++    }
++
++    impl Compact for ProtectedEoaTxEnvelope {
++        fn to_compact<B>(&self, buf: &mut B) -> usize
++        where
++            B: BufMut + AsMut<[u8]>,
++        {
++            let start = buf.as_mut().len();
++            self.encode_2718(buf);
++            buf.as_mut().len() - start
++        }
++
++        fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
++            let tx = Self::decode_2718_exact(&buf[..len])
++                .expect("valid protected EOA compact transaction envelope");
++            (tx, &buf[len..])
++        }
++    }
++
++    impl Compact for ProtectedEoaPooledTxEnvelope {
++        fn to_compact<B>(&self, buf: &mut B) -> usize
++        where
++            B: BufMut + AsMut<[u8]>,
++        {
++            let start = buf.as_mut().len();
++            self.encode_2718(buf);
++            buf.as_mut().len() - start
++        }
++
++        fn from_compact(buf: &[u8], len: usize) -> (Self, &[u8]) {
++            let tx = Self::decode_2718_exact(&buf[..len])
++                .expect("valid protected EOA compact pooled transaction envelope");
++            (tx, &buf[len..])
++        }
++    }
++}
++
++#[cfg(feature = "reth-codec")]
++reth_codecs::impl_compression_for_compact!(ProtectedEoaTxEnvelope, ProtectedEoaPooledTxEnvelope);
