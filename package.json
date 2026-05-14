@@ -1,0 +1,11 @@
+{
+  "name": "protected-eoa-reth-local",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "worldid:link": "node scripts/worldid-link.mjs"
+  },
+  "dependencies": {
+    "@worldcoin/idkit-core": "^4.0.0"
+  }
+}

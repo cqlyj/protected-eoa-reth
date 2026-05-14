@@ -1,0 +1,9 @@
+/reth/
+/out/*
+!/out/.gitkeep
+/.env
+/.env.*
+!/.env.example
+/target/
+/node_modules/
+/.cargo/
